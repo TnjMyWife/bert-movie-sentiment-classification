@@ -342,55 +342,31 @@ class SentimentClassifier:
                 print(f"Train Loss={tr_loss:.4f} | Train Acc={tr_acc:.4f}")
                 print(f"Val   Loss={val_loss:.4f} | Val   Acc={val_acc:.4f}")
 
-                # 阻塞等待所有进程完成该轮训练
-                if self.distributed:
-                    dist.barrier()
-
-                    # 保存最优模型
-                    if val_acc > self.best_val_acc:
-                        self.best_val_acc = val_acc
-                        torch.save({
-                            'model_state_dict': self.model.module.state_dict() if hasattr(self.model,
-                                                                                          "module") else self.model.state_dict(),
-                            'optimizer_state_dict': self.optimizer.state_dict(),
-                            'best_acc': self.best_val_acc,
-                            'epoch': ep + 1
-                        }, self.args.save_path)
-                        print(f"Best model saved! Current best val acc: {self.best_val_acc:.4f}")
-                        self.early_stop_counter = 0
-                    else:
-                        # 早停更新
-                        self.early_stop_counter += 1
-                        print(f"Early stop counter: {self.early_stop_counter}/{self.args.patience}")
-                        if self.early_stop_counter >= self.args.patience:       # 超过耐心值停止训练
-                            print("Early stopping triggered!!!")
-                            break
-            else:
-                # 非主进程等待模型保存
-                if self.distributed:
-                    dist.barrier()
-
-        # 主进程加载最优模型
-        if is_main_process():
-            checkpoint = torch.load(self.args.save_path, map_location="cpu")
-            state_dict = checkpoint['model_state_dict']
-        else:
-            state_dict = None
-
-        # 统一模型
+                # 保存最优模型
+                if val_acc > self.best_val_acc:
+                    self.best_val_acc = val_acc
+                    torch.save({
+                        'model_state_dict': self.model.module.state_dict() if hasattr(self.model, "module") else self.model.state_dict(),
+                        'optimizer_state_dict': self.optimizer.state_dict(),
+                        'best_acc': self.best_val_acc,
+                        'epoch': ep + 1
+                    }, self.args.save_path)
+                    print(f"Best model saved! Current best val acc: {self.best_val_acc:.4f}")
+                #     self.early_stop_counter = 0
+                # else:
+                #     # 早停更新
+                #     self.early_stop_counter += 1
+                #     print(f"Early stop counter: {self.early_stop_counter}/{self.args.patience}")
+                #     if self.early_stop_counter >= self.args.patience:  # 超过耐心值停止训练
+                #         print("Early stopping triggered!!!")
+                #         break
+        # 阻塞等待所有进程
         if self.distributed:
-            # 广播模型权重
-            state_dict = dist.broadcast_object_list([state_dict], src=0)[0] if not is_main_process() else state_dict
-            # set model parameters
-            if hasattr(self.model, "module"):
-                self.model.module.load_state_dict(state_dict)
-            else:
-                self.model.load_state_dict(state_dict)
-        else:
-            if hasattr(self.model, "module"):
-                self.model.module.load_state_dict(state_dict)
-            else:
-                self.model.load_state_dict(state_dict)
+            dist.barrier()
+
+        # 加载最优模型
+        checkpoint = torch.load(self.args.save_path, map_location="cpu")
+        self.model.module.load_state_dict(checkpoint['model_state_dict'])
 
         if is_main_process():
             self.plot_curves()
@@ -464,7 +440,7 @@ class SentimentClassifier:
         plt.title("Train / Validation Accuracy")
         plt.xlabel("Epoch")
         plt.ylabel("Accuracy")
-        plt.ylim(min(min(self.train_accs), min(self.val_accs)), 1.0)  # 聚焦有效范围
+        plt.ylim(min(min(self.train_accs), min(self.val_accs))-0.05, 1.0)
         plt.grid(alpha=0.3)
         plt.legend()
 
@@ -497,15 +473,15 @@ def parse_args():
     parser.add_argument("--patience", type=int, default=3)
     parser.add_argument("--max_grad_norm", type=float, default=1.0)
     parser.add_argument("--num_workers", type=int, default=4)
-    parser.add_argument("--save_path", type=str, default="sentiment_model.pt")
+    parser.add_argument("--save_path", type=str, default="bert_lr1e-5_bs32_ep15.pt")
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--warmup_ratio", type=float, default=0.1)
+    parser.add_argument("--warmup_ratio", type=float, default=0.15)
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
-
+    args.save_path = f"{args.save_path}_lr{args.lr}_bs{args.batch_size}_ep{args.epochs}_dp{args.drop_out}_wp{args.warmup_ratio}.pt"
     # 分布式环境初始化
     distributed_inited = False
     if torch.cuda.is_available():
@@ -521,17 +497,17 @@ def main():
 
     # 数据集划分，6:2:2，stratify保证正负样本平衡
     train_data, temp_data = train_test_split(
-        data, test_size=0.4, random_state=88, stratify=[d["sentiment"] for d in data]
+        data, test_size=0.4, random_state=0, stratify=[d["sentiment"] for d in data]
     )
     val_data, test_data = train_test_split(
-        temp_data, test_size=0.5, random_state=88, stratify=[d["sentiment"] for d in temp_data]
+        temp_data, test_size=0.5, random_state=0, stratify=[d["sentiment"] for d in temp_data]
     )
 
     if not dist.is_available() or not dist.is_initialized() or dist.get_rank() == 0:
         print(f"Train size: {len(train_data)}, Val size: {len(val_data)}, Test size: {len(test_data)}")
 
-    clf = SentimentClassifier(args, train_data=train_data, val_data=val_data, test_data=test_data)
 
+    clf = SentimentClassifier(args, train_data=train_data, val_data=val_data, test_data=test_data)
     # 训练前测试
     init_loss, init_acc = clf.test()
     if is_main_process():

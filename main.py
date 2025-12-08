@@ -4,6 +4,7 @@ import csv
 import random
 import argparse
 import numpy as np
+from matplotlib import pyplot as plt
 from tqdm.auto import tqdm
 
 import torch
@@ -32,12 +33,10 @@ def is_main_process():
     return not dist.is_available() or not dist.is_initialized() or dist.get_rank() == 0
 
 
+# 在各进程间收集变长1D tensor（用于收集prediction和label，统计Acc）
+# 仅返回给rank 0 完整的concatenated tensor
 def gather_tensors(tensor, local_len, device):
-    """
-    在各进程间收集变长 1D tensor（torch.long）
-    返回全局 concatenated tensor 仅在主进程（rank 0）有实际有效长度，其他进程返回 None
-    """
-    # gather lengths first
+    # 先收集每个rank的1D张量长度
     local_len_t = torch.tensor([local_len], device=device)
     world_size = dist.get_world_size()
     lengths = [torch.zeros_like(local_len_t) for _ in range(world_size)]
@@ -45,7 +44,7 @@ def gather_tensors(tensor, local_len, device):
     lengths = [int(l.item()) for l in lengths]
     max_len = max(lengths)
 
-    # pad tensor to max_len
+    # 各自padding到最长长度，以方便all_gather
     if local_len < max_len:
         pad = torch.zeros(max_len - local_len, dtype=tensor.dtype, device=device)
         tensor_pad = torch.cat([tensor, pad], dim=0)
@@ -56,6 +55,7 @@ def gather_tensors(tensor, local_len, device):
     gathered = [torch.zeros_like(tensor_pad) for _ in range(world_size)]
     dist.all_gather(gathered, tensor_pad)
 
+    # 主进程拼接并返回
     if is_main_process():
         parts = []
         for i, g in enumerate(gathered):
@@ -74,6 +74,7 @@ def clean_text(t):
     t = re.sub(r"[^A-Za-z0-9.,!? ]", " ", t)    # 保留常见字符
     t = re.sub(r"\s+", " ", t).strip()
     return t
+
 
 # 简单的数据增强，情感同义词替换
 def augment_text(text, aug_prob=0.1):
@@ -214,6 +215,7 @@ class SentimentClassifier:
         self.train_losses, self.val_losses = [], []
         self.train_accs, self.val_accs = [], []
         self.best_val_acc = 0.0
+        self.early_stop_counter = 0
 
     def collate_fn(self, batch):
         reviews, labels = zip(*batch)
@@ -279,7 +281,6 @@ class SentimentClassifier:
         else:
             tr_acc = accuracy_score(trues, preds)
 
-        # main process returns scalar metrics; other ranks return None for accuracy
         return total_loss / len(self.train_loader), tr_acc
 
     def eval_loop(self, loader, desc="Validating"):
@@ -345,30 +346,40 @@ class SentimentClassifier:
                 if self.distributed:
                     dist.barrier()
 
-                # 保存最优模型
-                if val_acc > self.best_val_acc:
-                    self.best_val_acc = val_acc
-                    torch.save({
-                        'model_state_dict': self.model.module.state_dict() if hasattr(self.model, "module") else self.model.state_dict(),
-                        'optimizer_state_dict': self.optimizer.state_dict(),
-                        'best_acc': self.best_val_acc,
-                        'epoch': ep + 1
-                    }, self.args.save_path)
-                    print(f"Best model saved! Current best val acc: {self.best_val_acc:.4f}")
+                    # 保存最优模型
+                    if val_acc > self.best_val_acc:
+                        self.best_val_acc = val_acc
+                        torch.save({
+                            'model_state_dict': self.model.module.state_dict() if hasattr(self.model,
+                                                                                          "module") else self.model.state_dict(),
+                            'optimizer_state_dict': self.optimizer.state_dict(),
+                            'best_acc': self.best_val_acc,
+                            'epoch': ep + 1
+                        }, self.args.save_path)
+                        print(f"Best model saved! Current best val acc: {self.best_val_acc:.4f}")
+                        self.early_stop_counter = 0
+                    else:
+                        # 早停更新
+                        self.early_stop_counter += 1
+                        print(f"Early stop counter: {self.early_stop_counter}/{self.args.patience}")
+                        if self.early_stop_counter >= self.args.patience:       # 超过耐心值停止训练
+                            print("Early stopping triggered!!!")
+                            break
             else:
                 # 非主进程等待模型保存
                 if self.distributed:
                     dist.barrier()
 
-        # load best model on all processes (main loads and then broadcast)
+        # 主进程加载最优模型
         if is_main_process():
             checkpoint = torch.load(self.args.save_path, map_location="cpu")
             state_dict = checkpoint['model_state_dict']
         else:
             state_dict = None
 
+        # 统一模型
         if self.distributed:
-            # broadcast state dict from main to others
+            # 广播模型权重
             state_dict = dist.broadcast_object_list([state_dict], src=0)[0] if not is_main_process() else state_dict
             # set model parameters
             if hasattr(self.model, "module"):
@@ -382,19 +393,21 @@ class SentimentClassifier:
                 self.model.load_state_dict(state_dict)
 
         if is_main_process():
+            self.plot_curves()
             print(f"\nFinal best val accuracy: {checkpoint['best_acc']:.4f} (epoch {checkpoint['epoch']})")
+
+        if self.distributed:
+            dist.barrier()
+
+        print("Training finished!Ready to test...")
         return self.train_losses, self.val_losses, self.train_accs, self.val_accs
 
     def test(self):
-        # evaluate on test set and print classification report on main process
         test_loss, test_acc = self.eval_loop(self.test_loader, desc="Testing")
 
-        # gather predictions & labels across processes for classification_report
-        # we will recompute predictions to gather logits for each sample
         all_preds = None
         all_trues = None
 
-        # collect per-process preds & trues again (safer)
         self.model.eval()
         preds, trues = [], []
         with torch.no_grad():
@@ -408,6 +421,7 @@ class SentimentClassifier:
                 preds.extend(torch.argmax(logits, dim=1).cpu().numpy())
                 trues.extend(labels.cpu().numpy())
 
+        # 收集预测值和真值
         if self.distributed:
             pred_t = torch.tensor(preds, dtype=torch.long, device=self.device) if len(preds) > 0 else torch.tensor([], dtype=torch.long, device=self.device)
             true_t = torch.tensor(trues, dtype=torch.long, device=self.device) if len(trues) > 0 else torch.tensor([], dtype=torch.long, device=self.device)
@@ -427,6 +441,37 @@ class SentimentClassifier:
             print(classification_report(all_trues, all_preds, target_names=["negative", "positive"]))
 
         return test_loss, test_acc
+
+    def plot_curves(self, save_path="train_val_curves.png"):
+        plt.figure(figsize=(12, 5))
+
+        x = np.arange(1, len(self.train_losses) + 1)
+
+        # ---- Loss subplot ----
+        plt.subplot(1, 2, 1)
+        plt.plot(x, self.train_losses, marker="o", label="Train Loss")
+        plt.plot(x, self.val_losses, marker="s", label="Validation Loss")
+        plt.title("Train / Validation Loss")
+        plt.xlabel("Epoch")
+        plt.ylabel("Loss")
+        plt.grid(alpha=0.3)
+        plt.legend()
+
+        # ---- Accuracy subplot ----
+        plt.subplot(1, 2, 2)
+        plt.plot(x, self.train_accs, marker="o", label="Train Accuracy")
+        plt.plot(x, self.val_accs, marker="s", label="Validation Accuracy")
+        plt.title("Train / Validation Accuracy")
+        plt.xlabel("Epoch")
+        plt.ylabel("Accuracy")
+        plt.ylim(min(min(self.train_accs), min(self.val_accs)), 1.0)  # 聚焦有效范围
+        plt.grid(alpha=0.3)
+        plt.legend()
+
+        plt.tight_layout()
+        plt.savefig(save_path, dpi=300, bbox_inches='tight')
+        plt.show()
+        print("Training curve had been saved to：", save_path)
 
 
 def setup_distributed():

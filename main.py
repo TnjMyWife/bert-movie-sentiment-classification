@@ -17,6 +17,8 @@ from sklearn.model_selection import train_test_split
 
 from transformers import BertTokenizer, BertForSequenceClassification, get_linear_schedule_with_warmup
 
+from data_preprocess import load_dataset_from_csv
+
 
 def set_seed(seed=0):
     random.seed(seed)
@@ -76,25 +78,6 @@ def clean_text(t):
     return t
 
 
-# 简单的数据增强，情感同义词替换
-def augment_text(text, aug_prob=0.1):
-    if random.random() > aug_prob:
-        return text
-    synonyms = {
-        "good": "great", "great": "excellent", "bad": "terrible",
-        "terrible": "awful", "happy": "pleased", "sad": "unhappy",
-        "love": "like", "hate": "dislike", "best": "top", "worst": "bottom"
-    }
-    words = text.split()
-    new_words = []
-    for word in words:
-        if word in synonyms and random.random() < 0.3:
-            new_words.append(synonyms[word])
-        else:
-            new_words.append(word)
-    return " ".join(new_words)
-
-
 class ReviewDataset(Dataset):
     def __init__(self, data, label2id, augment=False):
         self.data = data
@@ -107,8 +90,6 @@ class ReviewDataset(Dataset):
     def __getitem__(self, idx):
         item = self.data[idx]
         review = clean_text(item["review"])                 # 清洗
-        if self.augment:
-            review = augment_text(review)                   # 增强
         return review, self.label2id[item["sentiment"]]
 
 
@@ -324,6 +305,13 @@ class SentimentClassifier:
         return total_loss / len(loader), val_acc
 
     def trainer(self):
+        # 训练前验证
+        init_loss, init_acc = self.eval_loop(self.val_loader, desc="Validating")
+        self.val_losses.append(init_loss)
+        self.val_accs.append(init_acc)
+        if is_main_process():
+            print(f"\nBefore training: Val Loss={init_loss:.4f},  Val Acc={init_acc:.4f}")
+
         for ep in range(self.args.epochs):
             self.args.epoch = ep
             if is_main_process():
@@ -418,15 +406,16 @@ class SentimentClassifier:
 
         return test_loss, test_acc
 
-    def plot_curves(self, save_path="train_val_curves.png"):
+    def plot_curves(self):
         plt.figure(figsize=(12, 5))
 
-        x = np.arange(1, len(self.train_losses) + 1)
+        x1 = np.arange(1, len(self.train_losses) + 1)
+        x2 = np.arange(0, len(self.train_losses) + 1)
 
         # ---- Loss subplot ----
         plt.subplot(1, 2, 1)
-        plt.plot(x, self.train_losses, marker="o", label="Train Loss")
-        plt.plot(x, self.val_losses, marker="s", label="Validation Loss")
+        plt.plot(x1, self.train_losses, marker="o", label="Train Loss")
+        plt.plot(x2, self.val_losses, marker="s", label="Validation Loss")
         plt.title("Train / Validation Loss")
         plt.xlabel("Epoch")
         plt.ylabel("Loss")
@@ -435,8 +424,8 @@ class SentimentClassifier:
 
         # ---- Accuracy subplot ----
         plt.subplot(1, 2, 2)
-        plt.plot(x, self.train_accs, marker="o", label="Train Accuracy")
-        plt.plot(x, self.val_accs, marker="s", label="Validation Accuracy")
+        plt.plot(x1, self.train_accs, marker="o", label="Train Accuracy")
+        plt.plot(x2, self.val_accs, marker="s", label="Validation Accuracy")
         plt.title("Train / Validation Accuracy")
         plt.xlabel("Epoch")
         plt.ylabel("Accuracy")
@@ -445,9 +434,9 @@ class SentimentClassifier:
         plt.legend()
 
         plt.tight_layout()
-        plt.savefig(save_path, dpi=300, bbox_inches='tight')
+        plt.savefig(f"{self.args.save_path}.png", dpi=300, bbox_inches='tight')
         plt.show()
-        print("Training curve had been saved to：", save_path)
+        print("Training curve had been saved to：", f"{self.args.save_path}.png")
 
 
 def setup_distributed():
@@ -473,7 +462,7 @@ def parse_args():
     parser.add_argument("--patience", type=int, default=3)
     parser.add_argument("--max_grad_norm", type=float, default=1.0)
     parser.add_argument("--num_workers", type=int, default=4)
-    parser.add_argument("--save_path", type=str, default="bert_lr1e-5_bs32_ep15.pt")
+    parser.add_argument("--save_path", type=str, default="best_bert")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--warmup_ratio", type=float, default=0.15)
     return parser.parse_args()
@@ -491,27 +480,14 @@ def main():
             print("Warning: distributed init failed:", e)
             distributed_inited = False
 
-    # 读取数据集
-    with open("dataset.csv", "r", encoding="utf-8") as f:
-        data = list(csv.DictReader(f))
-
-    # 数据集划分，6:2:2，stratify保证正负样本平衡
-    train_data, temp_data = train_test_split(
-        data, test_size=0.4, random_state=0, stratify=[d["sentiment"] for d in data]
-    )
-    val_data, test_data = train_test_split(
-        temp_data, test_size=0.5, random_state=0, stratify=[d["sentiment"] for d in temp_data]
-    )
-
+    train_data = load_dataset_from_csv("datasets/train_augmented.csv")
+    val_data = load_dataset_from_csv("datasets/val.csv")
+    test_data = load_dataset_from_csv("datasets/test.csv")
     if not dist.is_available() or not dist.is_initialized() or dist.get_rank() == 0:
+        print(args)
         print(f"Train size: {len(train_data)}, Val size: {len(val_data)}, Test size: {len(test_data)}")
 
-
     clf = SentimentClassifier(args, train_data=train_data, val_data=val_data, test_data=test_data)
-    # 训练前测试
-    init_loss, init_acc = clf.test()
-    if is_main_process():
-        print(f"\nBefore training: Val Loss={init_loss:.4f},  Val Acc={init_acc:.4f}")
 
     # 训练
     train_losses, val_losses, train_accs, val_accs = clf.trainer()
